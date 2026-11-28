@@ -814,9 +814,87 @@ function reqDiferencias(prev, nuevo) {   // qué cambió entre versiones: adjunt
 // 🧾 VERSIONES DE OFERTA: cada preparación crea un borrador con id propio (ventas, costo base y fuentes por ítem, con id de línea);
 //    al enviar se congela lo que Mercado Público mostró (captura) y la OC se enlaza a esa versión, nunca al borrador que vino después.
 const lineaId = (i, it) => texto(it?.lid || it?.id, 24) || ("L" + (i + 1));
+// 📎 Una fuente es EVIDENCIA de compra, no una estimación: proveedor, enlace o cotización, presentación, precio observado, cantidad disponible,
+//    stock, plazo y despacho. `evidencia` dice qué tan firme es (factura > cotizacion > precio_web > sin_fuente); `cubre:false` la deja para revisar
+//    (pack distinto, producto parecido, stock insuficiente). El precio se guarda tal cual se vio y se convierte a neto solo si no era neto.
+const EVIDENCIAS = ["factura", "cotizacion", "precio_web", "sin_fuente"];
 function normFuentes(xs) {
-  return (Array.isArray(xs) ? xs : []).slice(0, 8).map((f) => ({ proveedor: texto(f?.proveedor, 80), url: texto(f?.url, 300), producto: texto(f?.producto || f?.titulo, 160), sku: texto(f?.sku, 40),
-    precio: Math.round(Number(f?.precio) || 0) || null, precio_es_neto: f?.precio_es_neto === true, t: texto(f?.t || f?.fecha, 30) || ahora() })).filter((f) => f.url || f.proveedor);
+  return (Array.isArray(xs) ? xs : []).slice(0, 8).map((f) => {
+    const precio = Math.round(Number(f?.precio) || 0) || null, esNeto = f?.precio_es_neto === true;
+    return { proveedor: texto(f?.proveedor, 80), url: texto(f?.url, 300), producto: texto(f?.producto || f?.titulo, 160), sku: texto(f?.sku, 40),
+      presentacion: texto(f?.presentacion, 80), precio, precio_es_neto: esNeto, neto_unit: precio ? (esNeto ? precio : Math.round(precio / 1.19)) : null,
+      cantidad: Number(f?.cantidad) || null, stock: f?.stock === true ? true : f?.stock === false ? false : null, plazo_dias: Number(f?.plazo_dias) || null,
+      despacho: f?.despacho == null || f?.despacho === "" ? null : Math.max(0, Math.round(Number(f.despacho) || 0)), evidencia: EVIDENCIAS.includes(f?.evidencia) ? f.evidencia : (f?.url ? "precio_web" : "sin_fuente"),
+      cubre: f?.cubre === false ? false : true, nota: texto(f?.nota, 160), t: texto(f?.t || f?.fecha, 30) || ahora() };
+  }).filter((f) => f.url || f.proveedor);
+}
+// 💰 COSTEO: la decisión de ofertar sale del costo de abastecer ESTA compra (ítems respaldados + flete + descarga + otros), no del histórico.
+//    piso rentable = costo puesto en destino ÷ (1 − margen mínimo − variables %), para que el margen sea sobre la VENTA y el flete también lleve margen.
+//    Ej.: compra 1.000.000 + despacho 200.000 → piso 1.500.000 al 20 %; con 3 % de variables, 1.556.627. El PPM se muestra aparte, no entra al piso.
+//    DA: todos los ítems respaldados y precio ≥ piso · VERIFICAR: falta evidencia, stock, plazo o despacho, o el presupuesto es referencial y no alcanza
+//    · NO DA: servicio que no ejecutamos, plazo incompatible, o costo confirmado que no permite ofertar dentro del tope.
+const COSTEO_DEF = { modo: "bloquear", margen_min: 0.20, variables: 0.03, ppm: 0.0025 };
+const costeoOpc = async (store) => ({ ...COSTEO_DEF, ...((await store.get("costeo/opciones", { type: "json" })) || {}) });
+function costear(t, opc = COSTEO_DEF) {
+  const items = Array.isArray(t.items) ? t.items : [], ej = t.ejecucion || {}, fl = t.flags || {};
+  const precios = t.firma?.precios || items.map((it) => it.p || 0), despacho = Number(t.firma?.despacho) || 0;
+  const plazoCompra = (() => { const m = /(\d+)\s*d[ií]a/i.exec(String(t.plazo || "")); return m ? Number(m[1]) : null; })();
+  const lineas = items.map((it, k) => {
+    const q = Number(it.q) || 1, venta_unit = Math.round(Number(precios[k]) || Number(it.p) || 0);
+    const F = (it.fuentes || []).filter((f) => f.neto_unit), cb = it.costo_base?.neto_unit || null;
+    const sel = it.costo_base?.fuente_idx != null ? (it.fuentes || [])[it.costo_base.fuente_idx] : (F.find((f) => f.cubre && f.evidencia !== "sin_fuente") || F[0] || null);
+    const costo_unit = cb || sel?.neto_unit || null, falta = [];
+    if (!sel && !cb) falta.push("sin fuente");
+    if (sel && sel.evidencia === "sin_fuente") falta.push("evidencia");
+    if (sel && sel.cubre === false) falta.push("equivalencia");
+    if (sel && sel.stock === false) falta.push("stock"); if (sel && sel.cantidad != null && sel.cantidad < q) falta.push("cantidad");
+    if (sel && plazoCompra != null && sel.plazo_dias != null && sel.plazo_dias > plazoCompra) falta.push("plazo");
+    if (sel && sel.despacho == null && !ej.flete && !fl.retiro) falta.push("despacho");
+    const evidencia = cb && !sel ? (it.costo_base?.metodo === "proveedor_seleccionado" ? "cotizacion" : "sin_fuente") : (sel?.evidencia || "sin_fuente");
+    return { lid: it.lid || "L" + (k + 1), d: texto(it.d, 120), q, venta_unit, venta: venta_unit * q, costo_unit, costo: costo_unit ? costo_unit * q : null,
+      despacho_fuente: sel?.despacho || 0, evidencia, proveedor: sel?.proveedor || null, respaldado: !!costo_unit && !falta.length, falta };
+  });
+  const costo_items = lineas.reduce((s, l) => s + (l.costo || 0), 0), desp_fuentes = lineas.reduce((s, l) => s + (l.despacho_fuente || 0), 0);
+  const ejecucion = { flete: Math.max(0, Math.round(Number(ej.flete) || 0)), descarga: Math.max(0, Math.round(Number(ej.descarga) || 0)), otros: Math.max(0, Math.round(Number(ej.otros) || 0)), nota: texto(ej.nota, 160) };
+  const destino = costo_items + desp_fuentes + ejecucion.flete + ejecucion.descarga + ejecucion.otros;
+  const venta = lineas.reduce((s, l) => s + l.venta, 0) + despacho;
+  const piso = Math.round(destino / (1 - opc.margen_min - opc.variables)), variables = Math.round(venta * opc.variables);
+  const utilidad = venta - destino - variables, margen = venta ? utilidad / venta : 0, ppm = Math.round(venta * opc.ppm);
+  const sinCosto = lineas.filter((l) => !l.costo_unit).length, sinRespaldo = lineas.filter((l) => !l.respaldado);
+  const presupuesto = Number(t.monto) || null, tope = fl.tope === true;   // tope: las bases fijan el presupuesto como máximo; si no, es referencial
+  let estado, motivo;
+  if (fl.no_ejecutable) { estado = "NO DA"; motivo = "servicio o bien que no ejecutamos: " + (texto(fl.no_ejecutable, 120) === "true" ? "fuera de capacidad" : texto(fl.no_ejecutable, 120)); }
+  else if (!lineas.length) { estado = "VERIFICAR"; motivo = "sin ítems todavía"; }
+  else if (plazoCompra != null && fl.dias_transito && fl.dias_transito > plazoCompra) { estado = "NO DA"; motivo = `plazo ${plazoCompra} día(s) < tránsito ${fl.dias_transito} día(s)`; }
+  else if (sinCosto === lineas.length) { estado = "VERIFICAR"; motivo = "ningún ítem tiene costo con fuente"; }
+  else if (sinRespaldo.length) { estado = "VERIFICAR"; motivo = sinRespaldo.map((l) => `${l.lid}: ${l.falta.join(", ") || "sin costo"}`).join(" · ").slice(0, 240); }
+  else if (venta >= piso) { estado = "DA"; motivo = `margen ${Math.round(margen * 1000) / 10} % ≥ ${Math.round(opc.margen_min * 100)} %`; }
+  else if (tope && presupuesto && piso > presupuesto) { estado = "NO DA"; motivo = `piso ${clpS(piso)} supera el tope ${clpS(presupuesto)}`; }
+  else if (presupuesto && piso > presupuesto) { estado = "VERIFICAR"; motivo = `piso ${clpS(piso)} supera el presupuesto referencial ${clpS(presupuesto)}: revisar`; }
+  else { estado = "VERIFICAR"; motivo = `precio ${clpS(venta)} bajo el piso ${clpS(piso)}: subir a ${clpS(piso)} o bajar costo`; }
+  return { t: ahora(), estado, motivo, venta, despacho, costo_items, despacho_fuentes: desp_fuentes, ejecucion, destino, piso, variables, utilidad, margen: Math.round(margen * 10000) / 10000, ppm,
+    presupuesto, tope, plazo_dias: plazoCompra, lineas, params: { margen_min: opc.margen_min, variables: opc.variables, ppm: opc.ppm } };
+}
+// ⛔ compuerta antes de firmar: solo DA pasa; VERIFICAR y NO DA quedan en «costear» con el motivo (modo «avisar» deja pasar y solo anota).
+async function compuertaCosteo(store, t, b) {
+  if (t.tipo === "licitacion" || !Array.isArray(t.items) || !t.items.length) return null;
+  const opc = await costeoOpc(store); const c = costear(t, opc); t.costeo = c;
+  if (c.estado === "DA") return null;
+  if (b?.forzar) { c.forzado = { t: ahora(), por: texto(b.por || b.dispositivo || b.persona, 60) || "app", motivo: texto(b.forzar_motivo, 160) }; return null; }
+  if (opc.modo === "avisar") { anotar(t, null, `⚠ costeo ${c.estado}: ${c.motivo}`); return null; }
+  return c;
+}
+// 📏 al confirmar costos reales (OC) se compara con la foto del costeo: por línea, qué falló (precio, equivalencia, flete o plazo)
+function compararCosteo(t) {
+  const c = t.costeo, CC = t.op?.costos_confirmados || {}; if (!c) return null;
+  const lineas = c.lineas.map((l) => { const r = CC[l.lid]; if (!r) return { lid: l.lid, estado: "pendiente" };
+    const dp = l.costo_unit ? (r.neto_unit - l.costo_unit) / l.costo_unit : null, fallo = [];
+    if (dp != null && Math.abs(dp) > 0.10) fallo.push("precio"); if (!l.costo_unit) fallo.push("sin_estimacion");
+    if (r.stock && /no|sin|agotad/i.test(r.stock)) fallo.push("stock"); if (r.plazo && c.plazo_dias && /(\d+)/.test(r.plazo) && Number(RegExp.$1) > c.plazo_dias) fallo.push("plazo");
+    return { lid: l.lid, estimado: l.costo_unit, real: r.neto_unit, desvio: dp != null ? Math.round(dp * 1000) / 10 : null, evidencia_est: l.evidencia, evidencia_real: "factura" in r ? "factura" : "cotizacion", fallo }; });
+  const fleteReal = Object.values(CC).reduce((s, r) => s + (r.flete || 0), 0), fleteEst = c.ejecucion.flete + c.despacho_fuentes;
+  return { t: ahora(), lineas, flete: { estimado: fleteEst, real: fleteReal || null, fallo: fleteReal && fleteEst && Math.abs(fleteReal - fleteEst) / fleteEst > 0.15 },
+    completo: lineas.every((l) => l.estado !== "pendiente") };
 }
 function normCostoBase(c) {
   if (!c || typeof c !== "object") return null;
@@ -2691,6 +2769,7 @@ ALTERNATIVA PROPUESTA: ${prop}`;
       // costo vigente = líneas confirmadas; cuando están todas, pasa a ser el precio de compra acordado (con IVA) y el flete confirmado
       const items = t.items || []; const CC = op.costos_confirmados; const todas = items.length && items.every((it, k) => CC[it.lid || "L" + (k + 1)]);
       if (todas) { op.precio_acordado = Math.round(items.reduce((s2, it, k) => s2 + (CC[it.lid || "L" + (k + 1)].neto_unit || 0) * (it.q || 1), 0) * 1.19); const fl = items.reduce((s2, it, k) => s2 + (CC[it.lid || "L" + (k + 1)].flete || 0), 0); if (fl) op.costo_transporte = fl; op.pedido_informe = { t: ahora() }; }
+      try { const cmp = compararCosteo({ ...t, op }); if (cmp) t.costeo_real = cmp; } catch {}   // 📏 estimado al ofertar vs confirmado: qué falló
     }
     if (d.factoring_sol !== undefined) {   // 💬 solicitud de simulación al factoring: preparada → enviada (seguimiento en la OC)
       const x = d.factoring_sol || {}; op.factoring_sol = { ...(op.factoring_sol || {}), factoring: texto(x.factoring, 80), ejecutivo: texto(x.ejecutivo, 80), telefono: texto(x.telefono, 30), factura_folio: texto(x.factura_folio, 20), guias: (Array.isArray(x.guias) ? x.guias : []).slice(0, 10).map((g) => texto(g, 20)), contacto: texto(x.contacto, 200),
@@ -3032,6 +3111,11 @@ ALTERNATIVA PROPUESTA: ${prop}`;
       t.items = (t.items || []).map((it, k) => ({ ...it, lid: lineaId(k, it) })); nuevaVersion(t, "app", t.items, t.firma);
       t.neto = Math.round((t.items || []).reduce((s2, it, i) => s2 + (precios[i] || 0) * (it.q || 1), 0) + t.firma.despacho); t.total = Math.round(t.neto * 1.19);
       t.accion = "pdf"; t.pdf = previo?.pdf || false;
+      // 💰 fuentes y costos de ejecución ya cargados en la versión anterior se conservan para el costeo
+      if (previo?.items?.length === t.items.length) t.items = t.items.map((it, k) => ({ ...it, fuentes: it.fuentes?.length ? it.fuentes : previo.items[k].fuentes || [], costo_base: it.costo_base || previo.items[k].costo_base || null }));
+      if (previo?.ejecucion) t.ejecucion = previo.ejecucion; if (previo?.flags) t.flags = previo.flags;
+      const gate = await compuertaCosteo(store, t, b);
+      if (gate) { anotar(t, "costear", `💰 ${gate.estado}: ${gate.motivo}. Carga la fuente de cada ítem (o fuerza con motivo) antes de firmar.`); return json({ trabajo: await escribir(store, t), costeo: gate, bloqueada: true }); }
       anotar(t, "firmar", robotOn ? "Lista para firmar con tus precios (el robot agrega el PDF)." : "Lista para firmar con tus precios · el robot está apagado: va sin PDF, tú la ingresas en MP.");
       return json({ trabajo: await escribir(store, t), directo: true });
     }
@@ -3550,7 +3634,48 @@ ALTERNATIVA PROPUESTA: ${prop}`;
     if (Array.isArray(t.items) && t.items.length) { t.items = t.items.map((it, k) => { const f = map[it.lid || "L" + (k + 1)]; return f ? { ...it, lid: it.lid || "L" + (k + 1), fuentes: f.fuentes, costo_base: f.costo_base } : it; });
       const v = (t.versiones || []).find((x) => x.id === t.version_actual); if (v) v.items = v.items.map((it, k) => ({ ...it, ...(map[it.lid || "L" + (k + 1)] || {}) })); }
     else t._fuentes_pend = map;
-    await escribir(store, t); return json({ ok: true, n: Object.keys(map).length });
+    if (Array.isArray(t.items) && t.items.length) { const c = costear(t, await costeoOpc(store)); t.costeo = c; if (t.estado === "costear" && c.estado === "DA") anotar(t, "firmar", `💰 DA: ${c.motivo}. Lista para firmar.`); }
+    await escribir(store, t); return json({ ok: true, n: Object.keys(map).length, costeo: t.costeo || null });
+  }
+  // 💰 COSTEO · GET ?codigo= → cálculo al vuelo (sin guardar) · POST {codigo, items:[{lid, fuentes, costo_base}], ejecucion:{flete,descarga,otros}, flags:{tope, no_ejecutable, dias_transito, retiro}}
+  //    recalcula, guarda la foto y, si estaba en «costear» y ahora DA, la devuelve a Firmar. Opciones: GET/POST costeo-opciones {modo: bloquear|avisar, margen_min, variables, ppm}.
+  if (ruta === "costeo" && req.method === "GET") {
+    const t = await leer(store, limpiaCodigo(url.searchParams.get("codigo") || "")); if (!t) return json({ error: "No existe." }, 404);
+    return json({ costeo: costear(t, await costeoOpc(store)), guardado: t.costeo || null, real: t.costeo_real || null });
+  }
+  if (ruta === "costeo" && req.method === "POST") {
+    const b = await cuerpo(req), codigo = limpiaCodigo(b.codigo); if (!codigo) return json({ error: "Falta el código" }, 400);
+    const t = await leer(store, codigo); if (!t) return json({ error: "No existe." }, 404);
+    if (Array.isArray(b.items) && Array.isArray(t.items)) {
+      const map = {}; b.items.slice(0, 40).forEach((i, k) => { map[lineaId(k, i)] = i; });
+      t.items = t.items.map((it, k) => { const i = map[it.lid || "L" + (k + 1)]; if (!i) return it;
+        return { ...it, lid: it.lid || "L" + (k + 1), fuentes: i.fuentes !== undefined ? normFuentes(i.fuentes) : it.fuentes || [], costo_base: i.costo_base !== undefined ? normCostoBase(i.costo_base) : it.costo_base || null }; });
+    }
+    if (b.ejecucion && typeof b.ejecucion === "object") t.ejecucion = { ...(t.ejecucion || {}), ...b.ejecucion };
+    if (b.flags && typeof b.flags === "object") t.flags = { ...(t.flags || {}), ...b.flags };
+    const opc = await costeoOpc(store), c = costear(t, opc); t.costeo = c;
+    if (t.estado === "costear" && c.estado === "DA") anotar(t, "firmar", `💰 DA: ${c.motivo}. Lista para firmar.`);
+    else if (t.estado === "costear") anotar(t, null, `💰 ${c.estado}: ${c.motivo}`);
+    if (b.rechazo && typeof b.rechazo === "object") {   // 📚 OC rechazada o compra descartada: enseña, con su tipo de evidencia (no vale igual que una ejecutada)
+      t.rechazo = { t: ahora(), motivo: ["precio", "equivalencia", "flete", "plazo", "stock", "otro"].includes(b.rechazo.motivo) ? b.rechazo.motivo : "otro", evidencia: EVIDENCIAS.includes(b.rechazo.evidencia) ? b.rechazo.evidencia : "sin_fuente",
+        costo_real: Math.round(Number(b.rechazo.costo_real) || 0) || null, nota: texto(b.rechazo.nota, 240), por: texto(b.dispositivo || b.por, 60) }; }
+    return json({ trabajo: await escribir(store, t), costeo: c });
+  }
+  if (ruta === "costeo-opciones" && req.method === "GET") return json({ opciones: await costeoOpc(store) });
+  if (ruta === "costeo-opciones" && req.method === "POST") {
+    const b = await cuerpo(req), o = await costeoOpc(store);
+    if (b.modo) o.modo = b.modo === "avisar" ? "avisar" : "bloquear";
+    for (const k of ["margen_min", "variables", "ppm"]) if (b[k] != null) o[k] = Math.min(0.6, Math.max(0, Number(b[k]) || 0));
+    await store.setJSON("costeo/opciones", o); return json({ opciones: o });
+  }
+  // 📊 resumen del aprendizaje: por rubro/compra, estimado vs real y dónde falla más (precio, equivalencia, flete, plazo)
+  if (ruta === "costeo-resumen" && req.method === "GET") {
+    const { blobs } = await store.list({ prefix: "trabajo/" }); const filas = [];
+    for (const bl of blobs.slice(-400)) { const t = await store.get(bl.key, { type: "json" }); if (!t || !t.costeo) continue;
+      filas.push({ codigo: t.codigo, nombre: texto(t.nombre, 80), estado: t.estado, costeo: t.costeo.estado, margen: t.costeo.margen, venta: t.costeo.venta, piso: t.costeo.piso, forzado: !!t.costeo.forzado,
+        real: t.costeo_real ? { completo: t.costeo_real.completo, fallos: [...new Set(t.costeo_real.lineas.flatMap((l) => l.fallo || []))] } : null, rechazo: t.rechazo || null }); }
+    const fallos = {}; for (const f of filas) for (const x of [...(f.real?.fallos || []), ...(f.rechazo ? [f.rechazo.motivo] : [])]) fallos[x] = (fallos[x] || 0) + 1;
+    return json({ n: filas.length, fallos, filas });
   }
   if (ruta === "mercado" && req.method === "GET") return json({ mercado: (await store.get("mercado/lista", { type: "json" })) || {} });
   if (ruta === "mercado" && req.method === "POST") {
@@ -3959,6 +4084,11 @@ ALTERNATIVA PROPUESTA: ${prop}`;
         await store.set("pdf/" + t.codigo, bytes);
         t.pdf = true;
       }
+    }
+    // 💰 el robot la deja «lista para firmar» solo si el costeo DA; si no, queda en «costear» con el motivo y la foto del cálculo
+    if ((b.estado === "firmar" || b.estado === "lista") && t.tipo !== "licitacion") {
+      const gate = await compuertaCosteo(store, t, b);
+      if (gate) { b.estado = "costear"; b.mensaje = `💰 ${gate.estado}: ${gate.motivo}. ${b.mensaje ? "(" + String(b.mensaje).slice(0, 120) + ") " : ""}Carga la fuente de cada ítem antes de firmar.`; }
     }
     const cambio = b.estado && b.estado !== t.estado;
     anotar(t, b.estado || null, b.mensaje);

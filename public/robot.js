@@ -41,7 +41,7 @@
     ["Por hacer", ["en_cola", "probada", "cancelada"]],
     ["Preparando", ["tomado", "preparando"]],
     ["Para firmar", ["firmar", "lista"]],
-    ["Atención", ["requiere", "error"]],
+    ["Atención", ["requiere", "error", "costear"]],
     ["Enviadas", ["enviada", "confirmada"]],
   ];
   const COD_CA = /^\d{1,8}-\d{1,8}-COT\d{2}$/i;
@@ -120,6 +120,7 @@
     confirmada: { txt: "Enviada · confirmada", cls: "oro" },
     requiere:   { txt: "Necesita tu atención", cls: "rojo" },
     error:      { txt: "No se pudo",         cls: "rojo" },
+    costear:    { txt: "💰 Costear antes de firmar", cls: "ambar" },
     cancelada:  { txt: "Cancelada",          cls: "gris" },
     lic_bajando:    { txt: "Bajando bases",        cls: "azul", activo: true },
     lic_captcha:    { txt: "📋 Pega el código",    cls: "ambar", activo: true },
@@ -1410,6 +1411,43 @@
     </div>`;
   }
 
+  // 💰 COSTEO: costo puesto en destino, piso rentable, utilidad y margen al precio sugerido; una fuente verificable por ítem.
+  //    Se muestra en «costear» (bloqueada) y, plegado, en las listas para firmar: así se ve con qué respaldo sale cada precio.
+  function costeoHtml(t) {
+    const c = t.costeo; if (!c || t.tipo === "licitacion") return "";
+    const col = c.estado === "DA" ? "#5ef0b0" : c.estado === "NO DA" ? "#e8313f" : "#ffc24d";
+    const ev = { factura: "🧾 factura", cotizacion: "📄 cotización", precio_web: "🌐 precio web", sin_fuente: "— sin fuente" };
+    const lin = c.lineas.map((l) => `<tr><td>${esc(l.lid)} · ${esc((l.d || "").slice(0, 34))}<div class="muted" style="font-size:.66rem">${esc(ev[l.evidencia] || l.evidencia)}${l.proveedor ? " · " + esc(l.proveedor) : ""}${l.falta?.length ? ` · <span style="color:#ffc24d">falta: ${esc(l.falta.join(", "))}</span>` : ""}</div></td><td class="n">${l.costo_unit ? clp(l.costo_unit) : "—"}</td><td class="n"><b>${clp(l.venta_unit)}</b></td></tr>`).join("");
+    const abierto = t.estado === "costear" ? " open" : "";
+    const form = t.estado === "costear" ? `<div class="rb-env rb-sec" style="margin-top:8px">📎 Cargar fuente de un ítem</div>
+      <div class="muted" style="font-size:.7rem;margin:2px 0 6px">Evidencia de compra, no estimación: proveedor, enlace o cotización, precio tal como lo viste, stock y plazo. Si es un pack, un producto parecido o no hay stock suficiente, marca «no cubre».</div>
+      <div class="rb-cost-form" data-c="${esc(t.codigo)}" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:.76rem">
+        <select data-f="lid">${c.lineas.map((l) => `<option value="${esc(l.lid)}">${esc(l.lid)} · ${esc((l.d || "").slice(0, 28))}</option>`).join("")}</select>
+        <select data-f="evidencia"><option value="cotizacion">📄 Cotización firme</option><option value="precio_web">🌐 Precio web</option><option value="factura">🧾 Factura</option></select>
+        <input data-f="proveedor" placeholder="Proveedor"><input data-f="url" placeholder="Enlace o n° cotización">
+        <input data-f="presentacion" placeholder="Presentación (bolsa 20 kg, caja 10 un)"><input data-f="precio" inputmode="numeric" placeholder="Precio visto $">
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-f="precio_es_neto"> precio es neto</label><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-f="cubre" checked> cubre espec. y cantidad</label>
+        <input data-f="plazo_dias" inputmode="numeric" placeholder="Plazo del proveedor (días)"><input data-f="despacho" inputmode="numeric" placeholder="Despacho del proveedor $ (0 = retiro)">
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-f="stock" checked> hay stock</label><input data-f="cantidad" inputmode="numeric" placeholder="Cantidad disponible">
+      </div>
+      <div class="rb-env rb-sec" style="margin-top:8px">🚚 Costos de ejecución (toda la compra)</div>
+      <div class="rb-cost-ej" data-c="${esc(t.codigo)}" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;font-size:.76rem">
+        <input data-f="flete" inputmode="numeric" placeholder="Flete $" value="${c.ejecucion.flete || ""}"><input data-f="descarga" inputmode="numeric" placeholder="Descarga $" value="${c.ejecucion.descarga || ""}"><input data-f="otros" inputmode="numeric" placeholder="Otros $" value="${c.ejecucion.otros || ""}">
+        <label style="display:flex;gap:6px;align-items:center;grid-column:1/3"><input type="checkbox" data-f="tope" ${c.tope ? "checked" : ""}> el presupuesto es tope (las bases lo fijan)</label><input data-f="dias_transito" inputmode="numeric" placeholder="Tránsito (días)" value="${t.flags?.dias_transito || ""}">
+      </div>
+      <div class="row" style="gap:6px;margin-top:8px"><button type="button" class="btn small rb-go" data-rb="costeo-guardar" data-c="${esc(t.codigo)}">Guardar fuente y recalcular</button><button type="button" class="btn small" data-rb="costeo-no-ejecutable" data-c="${esc(t.codigo)}">No lo ejecutamos → NO DA</button></div>` : "";
+    return `<details class="rb-det"${abierto} style="border-left:3px solid ${col};padding-left:8px;margin-top:8px"><summary><b style="color:${col}">💰 ${esc(c.estado)}</b> · ${esc(c.motivo)}${c.forzado ? ` · <span style="color:#ffc24d">forzada por ${esc(c.forzado.por)}</span>` : ""}</summary>
+      <table class="rb-copias" style="margin-top:6px"><tr><td>Costo ítems (neto)</td><td class="n" colspan="2">${clp(c.costo_items)}</td></tr>
+        <tr><td>Despacho proveedores + flete + descarga + otros</td><td class="n" colspan="2">${clp(c.despacho_fuentes + c.ejecucion.flete + c.ejecucion.descarga + c.ejecucion.otros)}</td></tr>
+        <tr><td><b>Costo puesto en destino</b></td><td class="n" colspan="2"><b>${clp(c.destino)}</b></td></tr>
+        <tr><td><b>Piso rentable</b> (${Math.round(c.params.margen_min * 100)} % margen + ${Math.round(c.params.variables * 100)} % variables)</td><td class="n" colspan="2"><b>${clp(c.piso)}</b></td></tr>
+        <tr><td>Venta neta ofertada${c.despacho ? " (incl. despacho " + clp(c.despacho) + ")" : ""}</td><td class="n" colspan="2">${clp(c.venta)}</td></tr>
+        <tr><td>Utilidad al precio sugerido</td><td class="n" colspan="2" style="color:${c.utilidad >= 0 ? "#5ef0b0" : "#e8313f"}"><b>${clp(c.utilidad)}</b> · ${Math.round(c.margen * 1000) / 10} %</td></tr>
+        <tr><td class="muted">PPM aparte (${c.params.ppm * 100} % de la venta, va al flujo)</td><td class="n muted" colspan="2">${clp(c.ppm)}</td></tr>
+        <tr><th style="text-align:left;padding-top:6px">Ítem · evidencia</th><th class="n">Costo u.</th><th class="n">Venta u.</th></tr>${lin}</table>
+      ${t.costeo_real ? `<div class="muted" style="font-size:.7rem;margin-top:6px">📏 Real vs estimado: ${t.costeo_real.lineas.map((l) => l.estado === "pendiente" ? `${esc(l.lid)} pendiente` : `${esc(l.lid)} ${l.desvio != null ? (l.desvio > 0 ? "+" : "") + l.desvio + " %" : "sin estimación"}${l.fallo?.length ? " (" + esc(l.fallo.join(", ")) + ")" : ""}`).join(" · ")}${t.costeo_real.flete?.fallo ? " · flete desviado" : ""}</div>` : ""}
+      ${form}</details>`;
+  }
   function tarjeta(t) {
     if (t.tipo === "licitacion") return tarjetaLic(t);
     const e = est(t.estado);
@@ -1427,6 +1465,7 @@
     if (enviada && !t.op?.oc_codigo) acts.push(`<button class="btn small" data-rb="reabrir" data-c="${esc(t.codigo)}" type="button" title="Si en realidad no se envió, vuelve a Firmar con la misma oferta">↩ No se envió · volver a Firmar</button>`);
     if (t.estado === "probada") acts.push(`<button class="btn small rb-go" data-rb="ofertar" data-c="${esc(t.codigo)}" type="button">Preparar para firmar</button>`);
     if (["requiere", "error", "cancelada"].includes(t.estado)) acts.push(`<button class="btn small" data-rb="ofertar" data-c="${esc(t.codigo)}" type="button">Reintentar</button>`);
+    if (t.estado === "costear") acts.push(`<button class="btn small rb-go" data-rb="costeo-recalcular" data-c="${esc(t.codigo)}" type="button">↻ Recalcular</button><button class="btn small" data-rb="costeo-forzar" data-c="${esc(t.codigo)}" type="button" title="Pasa a Firmar aunque el costeo no dé: queda registrado con tu motivo">Forzar a Firmar</button>`);
     if (t.estado === "lista") acts.unshift(`<a class="btn small rb-remoto" href="${esc(leer().remoto || REMOTO_DEF)}" target="_blank" rel="noopener noreferrer">Dar el clic desde aquí ↗</a>`);
     if (t.pdf) acts.push(`<button class="btn small" data-rb="pdf" data-c="${esc(t.codigo)}" type="button">Ver PDF</button>`);
     acts.push(`<a class="btn small" href="${portal}" target="_blank" rel="noopener noreferrer">Mercado Público ↗</a>`);
@@ -1468,6 +1507,7 @@
         ${enviada && t.fecha_envio ? `<span>Enviada ${esc(t.fecha_envio)}</span>` : ""}
       </div>
       ${msg ? `<div class="rb-msg">${esc(msg)}</div>` : ""}
+      ${costeoHtml(t)}
       ${avisoIA}
       ${alertasHtml}
       ${billetera}${pasos}${declJurada}
@@ -1586,7 +1626,7 @@
     return `<div class="rb-cajas">${[...lista].sort((a, b) => orden(a) - orden(b)).map(caja).join("")}</div>`;
   }
   /* ---------- oportunidades: Por preparar · Por firmar · Hechas · No deseadas (desliza tipo Tinder) ---------- */
-  const EN_FIRMA = ["en_cola", "tomado", "preparando", "lista", "firmar", "probada", "requiere", "error",
+  const EN_FIRMA = ["en_cola", "tomado", "preparando", "lista", "firmar", "probada", "requiere", "error", "costear",
     "lic_bajando", "lic_captcha", "lic_analizando", "lic_revisar", "lic_lista", "lic_ingresando"];
   const HECHA = ["enviada", "confirmada"];
   // ✅ ya firmada: Mercado Público dijo «enviada correctamente» (aviso de Firma rápida o de otro celular). No vuelve a Firmar
@@ -6820,6 +6860,32 @@ Esto NO ingresa nada a Mercado Público: solo deja constancia en el ZIP de que r
     if (a === "ofertar" || a === "editar") {
       const t = trabajo(cod) || {};
       return pedirOferta({ codigo: cod, nombre: t.nombre, organismo: t.organismo, monto: t.monto }, a);
+    }
+    if (a === "costeo-guardar" || a === "costeo-recalcular" || a === "costeo-no-ejecutable" || a === "costeo-forzar") {
+      try {
+        const card = b.closest(".rb-card"); const val = (sel, f) => card?.querySelector(`${sel} [data-f="${f}"]`); const num = (sel, f) => { const x = val(sel, f); return x && x.value !== "" ? Number(String(x.value).replace(/\D/g, "")) : undefined; };
+        const body = { codigo: cod, dispositivo: dispositivo(false) };
+        if (a === "costeo-guardar") {
+          const lid = val(".rb-cost-form", "lid")?.value, t = trabajo(cod) || {}; const it = (t.items || []).find((x) => x.lid === lid) || {};
+          const f = { proveedor: val(".rb-cost-form", "proveedor")?.value, url: val(".rb-cost-form", "url")?.value, presentacion: val(".rb-cost-form", "presentacion")?.value, precio: num(".rb-cost-form", "precio"),
+            precio_es_neto: !!val(".rb-cost-form", "precio_es_neto")?.checked, cubre: !!val(".rb-cost-form", "cubre")?.checked, stock: !!val(".rb-cost-form", "stock")?.checked, cantidad: num(".rb-cost-form", "cantidad"),
+            plazo_dias: num(".rb-cost-form", "plazo_dias"), despacho: num(".rb-cost-form", "despacho") ?? null, evidencia: val(".rb-cost-form", "evidencia")?.value };
+          if (!f.proveedor || !f.precio) { toast("Falta proveedor o precio."); return; }
+          const fuentes = [...(it.fuentes || []), f].slice(-8);
+          body.items = [{ lid, fuentes, costo_base: { neto_unit: f.precio_es_neto ? f.precio : Math.round(f.precio / 1.19), metodo: "proveedor_seleccionado", fuente_idx: fuentes.length - 1 } }];
+        }
+        if (a === "costeo-guardar" || a === "costeo-recalcular") {
+          body.ejecucion = { flete: num(".rb-cost-ej", "flete") || 0, descarga: num(".rb-cost-ej", "descarga") || 0, otros: num(".rb-cost-ej", "otros") || 0 };
+          body.flags = { tope: !!val(".rb-cost-ej", "tope")?.checked, dias_transito: num(".rb-cost-ej", "dias_transito") || null };
+        }
+        if (a === "costeo-no-ejecutable") { const m = prompt("¿Por qué no lo ejecutamos? (servicio, fuera de rubro, sin proveedor…)"); if (m == null) return; body.flags = { no_ejecutable: m || "fuera de capacidad" }; }
+        if (a === "costeo-forzar") { const m = prompt("Forzar a Firmar aunque el costeo no dé. Motivo (queda registrado):"); if (!m) return;
+          const t = trabajo(cod) || {}; await api("pedir", { method: "POST", body: JSON.stringify({ codigo: cod, accion: "firmar", descuento: t.descuento, descuento_fijo: true, empresa: t.empresa, forzar: true, forzar_motivo: m, por: dispositivo(false), directo: true,
+            firma_app: t.firma ? { precios: t.firma.precios, despacho: t.firma.despacho, detalle: t.firma.detalle, items: t.items } : undefined }) }); await refrescar(); return; }
+        const r = await api("costeo", { method: "POST", body: JSON.stringify(body) });
+        toast(r.costeo ? `💰 ${r.costeo.estado}: ${r.costeo.motivo}` : (r.error || "Guardado")); await refrescar();
+      } catch (e) { toast(e.message); }
+      return;
     }
     if (a === "cancelar" || a === "olvidar") {
       try { await api(a, { method: "POST", body: JSON.stringify({ codigo: cod }) }); await refrescar(); }
