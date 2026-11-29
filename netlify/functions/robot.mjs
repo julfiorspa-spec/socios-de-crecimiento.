@@ -833,7 +833,9 @@ function normFuentes(xs) {
 //    Ej.: compra 1.000.000 + despacho 200.000 → piso 1.500.000 al 20 %; con 3 % de variables, 1.556.627. El PPM se muestra aparte, no entra al piso.
 //    DA: todos los ítems respaldados y precio ≥ piso · VERIFICAR: falta evidencia, stock, plazo o despacho, o el presupuesto es referencial y no alcanza
 //    · NO DA: servicio que no ejecutamos, plazo incompatible, o costo confirmado que no permite ofertar dentro del tope.
-const COSTEO_DEF = { modo: "bloquear", margen_min: 0.20, variables: 0.03, ppm: 0.0025 };
+// modo «avisar» por defecto: el costeo se calcula y se anota en cada oferta, pero NO frena la firma. «bloquear» se activa cuando el robot del PC
+// ya llene fuentes por ítem solo; si no, frena todas las tandas (pasó el 29-11 con NS Comex). Se cambia en /bot/costeo-opciones.
+const COSTEO_DEF = { modo: "avisar", margen_min: 0.20, variables: 0.03, ppm: 0.0025 };
 const costeoOpc = async (store) => ({ ...COSTEO_DEF, ...((await store.get("costeo/opciones", { type: "json" })) || {}) });
 function costear(t, opc = COSTEO_DEF) {
   const items = Array.isArray(t.items) ? t.items : [], ej = t.ejecucion || {}, fl = t.flags || {};
