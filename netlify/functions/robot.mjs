@@ -1848,8 +1848,10 @@ async function contextoComprador(store, organismo, nombreCompra) {
   const ocs = D.ocs, agiles = ocs.filter((o) => /-SE\d\d$/.test(o.c) && o.m > 0 && o.m <= 8500000);
   const dias = Math.max(7, (new Date(D.hasta) - new Date(D.desde)) / 86400000);
   const med = (a) => { const v = a.map((o) => o.m).sort((x, y) => x - y); return v.length ? v[Math.floor(v.length / 2)] : 0; };
-  const kw = normTxt(nombreCompra).split(/\s+/).filter((w) => w.length >= 5).slice(0, 12);
-  const sim = kw.length ? ocs.filter((o) => { const n = normTxt(o.n); return kw.filter((w) => n.includes(w)).length >= Math.min(2, kw.length); }) : [];
+  const STOP = new Set(["para", "compra", "adquisicion", "servicio", "servicios", "orden", "desde", "generada", "invitacion", "agil", "emergencia", "region", "regional", "direccion", "oficina", "varios", "otros", "material", "materiales", "elementos", "insumos"]);
+  const kw = [...new Set(normTxt(nombreCompra).split(/\s+/).filter((w) => w.length >= 4 && !STOP.has(w)))].slice(0, 12);
+  const minHit = kw.length >= 4 ? 2 : 1;
+  const sim = kw.length ? ocs.filter((o) => { const n = normTxt(o.n); return kw.filter((w) => n.includes(w)).length >= minHit; }) : [];
   const prov = {}; for (const o of sim) if (o.p) prov[o.p] = (prov[o.p] || 0) + 1;
   const top = Object.entries(prov).sort((a, b2) => b2[1] - a[1]).slice(0, 3);
   const fijo = top.length && top[0][1] >= 3 ? top[0][0] : null;
