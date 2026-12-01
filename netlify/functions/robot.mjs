@@ -1855,9 +1855,11 @@ async function contextoComprador(store, organismo, nombreCompra) {
   const prov = {}; for (const o of sim) if (o.p) prov[o.p] = (prov[o.p] || 0) + 1;
   const top = Object.entries(prov).sort((a, b2) => b2[1] - a[1]).slice(0, 3);
   const fijo = top.length && top[0][1] >= 3 ? top[0][0] : null;
+  const SC = (D.sc || []).filter((x) => { const n = normTxt(x.n); return kw.length && kw.filter((w) => n.includes(w)).length >= minHit; }).sort((a, b2) => String(b2.pub).localeCompare(String(a.pub)));
   const texto2 = `comprador ${c.nombre}: ${Math.round(agiles.length / dias * 30)} compras ágiles/mes, ticket mediano ${clpS(med(agiles))}` +
-    (sim.length ? `, ${sim.length} compras parecidas (${top.map(([n, k]) => `${texto(n, 40)} ×${k}`).join(", ")})` : ", sin compras parecidas en la base") + (fijo ? ` · proveedor fijo: ${texto(fijo, 40)}` : "");
-  return { id: c.id, nombre: c.nombre, agiles_mes: Math.round(agiles.length / dias * 30), ticket_mediano: med(agiles), parecidas: sim.length, proveedores: top.map(([n, k]) => ({ n, k })), fijo, texto: texto2 };
+    (sim.length ? `, ${sim.length} compras parecidas (${top.map(([n, k]) => `${texto(n, 40)} ×${k}`).join(", ")})` : ", sin compras parecidas en la base") + (fijo ? ` · proveedor fijo: ${texto(fijo, 40)}` : "") +
+    (SC.length ? ` · lo ha pedido ${SC.length} veces por cotización (última ${SC[0].pub})` : "");
+  return { id: c.id, nombre: c.nombre, agiles_mes: Math.round(agiles.length / dias * 30), ticket_mediano: med(agiles), parecidas: sim.length, proveedores: top.map(([n, k]) => ({ n, k })), fijo, recurrencia: SC.slice(0, 8).map((x) => ({ id: x.id, n: x.n, pub: x.pub })), texto: texto2 };
 }
 
 // 🏛 resumen liviano del licitador para la lista (el detalle completo va por /bot/trabajo y /bot/lic-auto)
@@ -3708,13 +3710,16 @@ ALTERNATIVA PROPUESTA: ${prop}`;
   if (ruta === "compradores" && req.method === "POST") {
     const b = await cuerpo(req); const id = texto(b.id, 30)?.toLowerCase().replace(/[^a-z0-9]+/g, "-"); if (!id || !Array.isArray(b.ocs)) return json({ error: "Faltan id u ocs" }, 400);
     const ocs = b.ocs.slice(0, 20000).map((o) => ({ c: texto(o.c, 30), n: texto(o.n, 140), u: texto(o.u, 60), p: texto(o.p, 80), f: texto(o.f, 10), e: texto(o.e, 30), m: Math.round(Number(o.m) || 0), t: texto(o.t, 30) })).filter((o) => o.c);
-    const prev = (await store.get("compradores/" + id, { type: "json" })) || { ocs: [] };
+    const prev = (await store.get("compradores/" + id, { type: "json" })) || { ocs: [], sc: [] };
     const map = new Map((prev.ocs || []).map((o) => [o.c, o])); for (const o of ocs) map.set(o.c, o);   // acumula: cada carga suma OC nuevas y actualiza las repetidas
     const all = [...map.values()]; const fechas = all.map((o) => o.f).filter(Boolean).sort();
-    await store.setJSON("compradores/" + id, { t: ahora(), nombre: texto(b.nombre, 80), desde: b.desde || fechas[0] || null, hasta: b.hasta || fechas[fechas.length - 1] || null, ocs: all });
+    // 📋 solicitudes de cotización del comprador (export «Búsqueda de cotizaciones»): qué pide, cada cuánto; sirven para la recurrencia y el cazador
+    const scMap = new Map((prev.sc || []).map((x) => [x.id, x]));
+    for (const x of (Array.isArray(b.cotizaciones) ? b.cotizaciones : []).slice(0, 5000)) { const id2 = texto(x.id, 30); if (id2) scMap.set(id2, { id: id2, n: texto(x.n, 140), u: texto(x.u, 60), pub: texto(x.pub, 10), cierre: texto(x.cierre, 10), e: texto(x.e, 20) }); }
+    await store.setJSON("compradores/" + id, { t: ahora(), nombre: texto(b.nombre, 80) || prev.nombre, desde: b.desde || prev.desde || fechas[0] || null, hasta: b.hasta || prev.hasta || fechas[fechas.length - 1] || null, ocs: all, sc: [...scMap.values()] });
     const L = (await store.get("compradores/lista", { type: "json" })) || { lista: [] }; const lista = (L.lista || []).filter((k) => k.id !== id);
-    lista.push({ id, nombre: texto(b.nombre, 80) || id, re: texto(b.re, 120) || id, n: all.length, t: ahora() }); await store.setJSON("compradores/lista", { lista, t: ahora() });
-    return json({ ok: true, id, n: all.length, nuevas: all.length - (prev.ocs || []).length });
+    lista.push({ id, nombre: texto(b.nombre, 80) || prev.nombre || id, re: texto(b.re, 120) || (L.lista || []).find((k) => k.id === id)?.re || id, n: all.length, sc: scMap.size, t: ahora() }); await store.setJSON("compradores/lista", { lista, t: ahora() });
+    return json({ ok: true, id, n: all.length, nuevas: all.length - (prev.ocs || []).length, sc: scMap.size });
   }
   if (ruta === "compradores" && req.method === "GET") {
     const org = url.searchParams.get("organismo") || "", nombre = url.searchParams.get("nombre") || "";
