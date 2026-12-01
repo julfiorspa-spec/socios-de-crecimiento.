@@ -1830,9 +1830,32 @@ async function cerebroPrecio(store, codigo, b) {
   const mr = (h && (seg ? h.ratioSeg : h.ratioPri)) || h?.ratioMed || (seg ? 0.94 : 0.92);
   let r = Math.min(seg && of === 0 ? 0.98 : 0.96, Math.max(h ? 0.55 : 0.85, mr - 0.01)); if (!seg && of != null && of >= 4) r -= 0.02;
   p *= 1.1;   // cotizamos justo bajo la mediana del ganador
+  // 🏛 comprador conocido (base de OC cargada en /bot/compradores): quién le vende esto, cuánto compra y si hay un proveedor fijo
+  let comprador = null;
+  try { comprador = await contextoComprador(store, b.organismo || x.organismo || x.comprador || "", nombre); } catch { comprador = null; }
+  if (comprador?.fijo) p *= 0.8;   // ya tiene un proveedor que le gana esto seguido: cuesta más entrar
   p = Math.max(0.02, Math.min(0.95, p));
-  const motivo = `${of == null ? "rivales desconocidos" : of + " rivales"}, ${seg ? "2° llamado" : "1er llamado"}${h ? `, mercado «${h.term}» gana al ${Math.round(mr * 100)} % (${h.n} compras)` : ", sin histórico de familia"}`;
-  return { prob: p, descuento: Math.max(0, Math.round((1 - r) * 1000) / 1000), ratio: r, familia: h?.term || null, pres, motivo };
+  const motivo = `${of == null ? "rivales desconocidos" : of + " rivales"}, ${seg ? "2° llamado" : "1er llamado"}${h ? `, mercado «${h.term}» gana al ${Math.round(mr * 100)} % (${h.n} compras)` : ", sin histórico de familia"}${comprador ? `; ${comprador.texto}` : ""}`;
+  return { prob: p, descuento: Math.max(0, Math.round((1 - r) * 1000) / 1000), ratio: r, familia: h?.term || null, pres, motivo, comprador: comprador || undefined };
+}
+// 🏛 COMPRADORES: base de órdenes de compra de un organismo (export «Listado de OC» de Mercado Público) guardada en compradores/<id>.
+//    Sirve para saber qué compra, cada cuánto, con qué ticket y quién le gana, y para avisar al cerebro cuando ya hay un proveedor fijo.
+async function contextoComprador(store, organismo, nombreCompra) {
+  const L = (await store.get("compradores/lista", { type: "json" })) || { lista: [] };
+  const org = normTxt(organismo); if (!org) return null;
+  const c = (L.lista || []).find((k) => { try { return new RegExp(k.re, "i").test(org); } catch { return false; } }); if (!c) return null;
+  const D = await store.get("compradores/" + c.id, { type: "json" }); if (!D?.ocs?.length) return null;
+  const ocs = D.ocs, agiles = ocs.filter((o) => /-SE\d\d$/.test(o.c) && o.m > 0 && o.m <= 8500000);
+  const dias = Math.max(7, (new Date(D.hasta) - new Date(D.desde)) / 86400000);
+  const med = (a) => { const v = a.map((o) => o.m).sort((x, y) => x - y); return v.length ? v[Math.floor(v.length / 2)] : 0; };
+  const kw = normTxt(nombreCompra).split(/\s+/).filter((w) => w.length >= 5).slice(0, 12);
+  const sim = kw.length ? ocs.filter((o) => { const n = normTxt(o.n); return kw.filter((w) => n.includes(w)).length >= Math.min(2, kw.length); }) : [];
+  const prov = {}; for (const o of sim) if (o.p) prov[o.p] = (prov[o.p] || 0) + 1;
+  const top = Object.entries(prov).sort((a, b2) => b2[1] - a[1]).slice(0, 3);
+  const fijo = top.length && top[0][1] >= 3 ? top[0][0] : null;
+  const texto2 = `comprador ${c.nombre}: ${Math.round(agiles.length / dias * 30)} compras ágiles/mes, ticket mediano ${clpS(med(agiles))}` +
+    (sim.length ? `, ${sim.length} compras parecidas (${top.map(([n, k]) => `${texto(n, 40)} ×${k}`).join(", ")})` : ", sin compras parecidas en la base") + (fijo ? ` · proveedor fijo: ${texto(fijo, 40)}` : "");
+  return { id: c.id, nombre: c.nombre, agiles_mes: Math.round(agiles.length / dias * 30), ticket_mediano: med(agiles), parecidas: sim.length, proveedores: top.map(([n, k]) => ({ n, k })), fijo, texto: texto2 };
 }
 
 // 🏛 resumen liviano del licitador para la lista (el detalle completo va por /bot/trabajo y /bot/lic-auto)
@@ -3678,6 +3701,23 @@ ALTERNATIVA PROPUESTA: ${prop}`;
         real: t.costeo_real ? { completo: t.costeo_real.completo, fallos: [...new Set(t.costeo_real.lineas.flatMap((l) => l.fallo || []))] } : null, rechazo: t.rechazo || null }); }
     const fallos = {}; for (const f of filas) for (const x of [...(f.real?.fallos || []), ...(f.rechazo ? [f.rechazo.motivo] : [])]) fallos[x] = (fallos[x] || 0) + 1;
     return json({ n: filas.length, fallos, filas });
+  }
+  // 🏛 COMPRADORES · POST {id, nombre, re, desde, hasta, ocs:[{c,n,u,p,f,e,m,t}]} carga la base de OC de un organismo · GET ?organismo=&nombre= devuelve el contexto que usa el cerebro
+  if (ruta === "compradores" && req.method === "POST") {
+    const b = await cuerpo(req); const id = texto(b.id, 30)?.toLowerCase().replace(/[^a-z0-9]+/g, "-"); if (!id || !Array.isArray(b.ocs)) return json({ error: "Faltan id u ocs" }, 400);
+    const ocs = b.ocs.slice(0, 20000).map((o) => ({ c: texto(o.c, 30), n: texto(o.n, 140), u: texto(o.u, 60), p: texto(o.p, 80), f: texto(o.f, 10), e: texto(o.e, 30), m: Math.round(Number(o.m) || 0), t: texto(o.t, 30) })).filter((o) => o.c);
+    const prev = (await store.get("compradores/" + id, { type: "json" })) || { ocs: [] };
+    const map = new Map((prev.ocs || []).map((o) => [o.c, o])); for (const o of ocs) map.set(o.c, o);   // acumula: cada carga suma OC nuevas y actualiza las repetidas
+    const all = [...map.values()]; const fechas = all.map((o) => o.f).filter(Boolean).sort();
+    await store.setJSON("compradores/" + id, { t: ahora(), nombre: texto(b.nombre, 80), desde: b.desde || fechas[0] || null, hasta: b.hasta || fechas[fechas.length - 1] || null, ocs: all });
+    const L = (await store.get("compradores/lista", { type: "json" })) || { lista: [] }; const lista = (L.lista || []).filter((k) => k.id !== id);
+    lista.push({ id, nombre: texto(b.nombre, 80) || id, re: texto(b.re, 120) || id, n: all.length, t: ahora() }); await store.setJSON("compradores/lista", { lista, t: ahora() });
+    return json({ ok: true, id, n: all.length, nuevas: all.length - (prev.ocs || []).length });
+  }
+  if (ruta === "compradores" && req.method === "GET") {
+    const org = url.searchParams.get("organismo") || "", nombre = url.searchParams.get("nombre") || "";
+    if (!org) return json({ compradores: ((await store.get("compradores/lista", { type: "json" })) || { lista: [] }).lista });
+    return json({ contexto: await contextoComprador(store, org, nombre) });
   }
   if (ruta === "mercado" && req.method === "GET") return json({ mercado: (await store.get("mercado/lista", { type: "json" })) || {} });
   if (ruta === "mercado" && req.method === "POST") {
